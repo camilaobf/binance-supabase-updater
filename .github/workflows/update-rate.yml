@@ -1,0 +1,97 @@
+name: Update Binance P2P Rate
+
+on:
+  schedule:
+    # Cada hora de 6am a 10pm (hora Bolivia UTC-4)
+    # En UTC esto es 10am-2am del día siguiente
+    - cron: '0 10-23 * * *'  # 6am-7pm Bolivia
+    - cron: '0 0-2 * * *'    # 8pm-10pm Bolivia
+
+    # Cada 3 horas de 10pm a 6am (hora Bolivia)
+    # En UTC esto es 2am-10am
+    - cron: '0 2,5,8 * * *'  # 10pm, 1am, 4am Bolivia
+
+  workflow_dispatch:  # Permite ejecución manual
+
+jobs:
+  update-rate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Binance P2P Rate
+        id: fetch-rate
+        run: |
+          echo "🔍 Fetching USDT/BOB rate from Binance P2P..."
+
+          RESPONSE=$(curl -s -X POST 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search' \
+            -H 'Content-Type: application/json' \
+            -d '{
+              "asset": "USDT",
+              "fiat": "BOB",
+              "merchantCheck": false,
+              "page": 1,
+              "payTypes": ["BANK_TRANSFER"],
+              "rows": 10,
+              "tradeType": "BUY"
+            }')
+
+          # Extraer el mejor precio
+          RATE=$(echo $RESPONSE | jq -r '.data[0].adv.price')
+
+          # Validar que obtuvimos un número válido
+          if ! [[ "$RATE" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+            echo "❌ Error: Invalid rate received: $RATE"
+            exit 1
+          fi
+
+          echo "rate=$RATE" >> $GITHUB_OUTPUT
+          echo "✅ Fetched rate: $RATE BOB/USDT"
+
+      - name: Update Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          RATE: ${{ steps.fetch-rate.outputs.rate }}
+        run: |
+          echo "📤 Updating rate in Supabase..."
+
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")
+
+          # Usar upsert para actualizar o insertar
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
+            "${SUPABASE_URL}/rest/v1/exchange_rates" \
+            -H "apikey: ${SUPABASE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: resolution=merge-duplicates" \
+            -d "{
+              \"currency\": \"USDT\",
+              \"rate_bob\": ${RATE},
+              \"source\": \"binance_p2p\",
+              \"updated_at\": \"${TIMESTAMP}\"
+            }")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | head -n-1)
+
+          if [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+            echo "✅ Rate updated successfully in Supabase: ${RATE} BOB/USDT"
+            echo "📊 HTTP Status: $HTTP_CODE"
+          else
+            echo "❌ Error updating Supabase"
+            echo "📊 HTTP Status: $HTTP_CODE"
+            echo "📝 Response: $BODY"
+            exit 1
+          fi
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "### ✅ Update Successful" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Rate**: ${{ steps.fetch-rate.outputs.rate }} BOB/USDT" >> $GITHUB_STEP_SUMMARY
+          echo "- **Time**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Source**: Binance P2P (BUY)" >> $GITHUB_STEP_SUMMARY
